@@ -217,7 +217,8 @@ function renderCustomerService(d) {
       <td>${styleBadge(p.attachmentStyle)}</td>
       <td>${styleBadge(p.partnerStyle)}</td>
       <td>${p.delivered ? '<span class="badge badge-delivered">✓ Delivered</span>' : '<span class="badge badge-waiting">Pending</span>'}
-        ${p.generic ? `<span class="badge badge-generic">Generic</span><button class="regen-btn" onclick="regenerate(this, '${p.email}')">Regenerate &amp; resend</button>` : ''}</td>
+        ${p.held ? '<span class="badge badge-generic">Held: needs fixing</span>' : p.generic ? '<span class="badge badge-generic">Generic</span>' : ''}
+        ${p.held || p.generic ? `<button class="regen-btn" onclick="regenerate(this, '${p.email}')">Regenerate &amp; resend</button>` : ''}</td>
     </tr>`).join('');
     clEl.innerHTML = `<table class="cs-table"><thead><tr>
       <th>Customer</th><th>Purchased</th><th>Their Style</th><th>Partner Style</th><th>Blueprint</th>
