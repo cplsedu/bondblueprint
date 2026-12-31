@@ -11,7 +11,7 @@ const { upsertLead, updateLeadSituation, getLeadByEmail, createPurchase, complet
 const VALID_EMAIL_RE  = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/;
 // Set CONVERTKIT_ENABLED=true in Railway when Kit sequences are active again
 const KIT_ENABLED = process.env.CONVERTKIT_ENABLED === 'true';
-const { sendBlueprintEmail, sendClaimReminderEmail, sendFailureAlert } = require('./lib/email');
+const { sendBlueprintEmail, sendClaimReminderEmail, sendFailureAlert, sendOrderHeldEmail } = require('./lib/email');
 
 // Never let an alert failure break the flow it is reporting on.
 const alert = (o) => sendFailureAlert(o).catch(e => console.error('[Alert] send failed:', e.message));
@@ -288,7 +288,8 @@ app.post('/api/v2/submit-quiz', aiLimiter, async (req, res) => {
       });
     } catch (err) {
       console.error('V2 blueprint generation failed:', err.message);
-      blueprint = buildFallbackBlueprint(attachmentStyle, partnerStyle);
+      await holdOrderForReview({ sessionId, paymentIntent: purchase.stripe_payment_intent, email, name, flow: 'v2', err });
+      return;
     }
     blueprint.partnerName = (who || '').trim().slice(0, 40);
 
@@ -420,8 +421,8 @@ app.post('/api/stan/submit', aiLimiter, async (req, res) => {
       });
     } catch (err) {
       console.error('Stan blueprint generation failed:', err.message);
-      alert({ stage: 'Blueprint generation (fell back to generic)', email: cleanEmail, detail: err.message });
-      blueprint = buildFallbackBlueprint(attachmentStyle, partnerStyle);
+      await holdOrderForReview({ sessionId: stanId, email: cleanEmail, name, flow: 'stan', err });
+      return;
     }
     if (diagnostic) blueprint.diagnostic = diagnostic;
     // Carried on the blueprint so the PDF can name them, including on a later
@@ -979,7 +980,8 @@ async function processCompletedCheckout(session) {
     blueprint = await generateBlueprint({ situation, who, theme, goal, myStyle: attachmentStyle || '', theirStyle: partnerStyle || '' });
   } catch (err) {
     console.error('Blueprint generation failed:', err.message);
-    blueprint = buildFallbackBlueprint(attachmentStyle, partnerStyle);
+    await holdOrderForReview({ sessionId, paymentIntent, email, name: name || lead?.name, flow: 'checkout', err });
+    return;
   }
 
   // Save blueprint and mark complete
@@ -1432,67 +1434,33 @@ function formatStyle(code) {
   return map[code] || code;
 }
 
-function buildFallbackBlueprint(myStyle, partnerStyle) {
-  return {
-    _fallback:         true,
-    title:             'Your Relationship Guide',
-    coverIntro:        'You showed up. That matters. This guide was built from what you shared and what the research says about this exact pattern. You are not the problem. The cycle is.',
-    situationSummary:  'The pattern between you is driven by differing attachment strategies, not a lack of love. Both of you are responding from nervous systems shaped long before this relationship. Neither of you is the problem. The cycle is.',
-    cycleLeft:         'Seeks connection, reaches for closeness',
-    cycleRight:        'Seeks distance, needs space to regulate',
-    insecurity: 'Underneath the trigger, your attachment system is asking one simple question: am I safe with you, and do I matter to you? The reaction feels big because the question is big. It is not drama. It is a nervous system protecting a real need.',
-    innerDialogue: [
-      { instead: 'They are pulling away because they do not care.',  try: 'Their distance is their nervous system regulating. It is not a verdict on me.' },
-      { instead: 'If I do not fix this right now, I will lose them.', try: 'Nothing real is lost in one calm hour. I can pause and still be okay.' },
-      { instead: 'I am too much.',                                    try: 'I have needs, and needs are not too much. I can voice them calmly.' }
-    ],
-    secureCope: 'The secure move is to soothe your body first and speak second. Regulate yourself, then reach out once, warmly and without pressure, naming the need underneath instead of protesting what they did. That is how the need actually gets met without feeding the loop.',
-    needsSelected: ['safety', 'value', 'comfort'],
-    understandingPartner: [
-      'Your partner\'s responses in conflict are driven by their nervous system, not by how much they care about you. Early attachment experiences create automatic responses to closeness and disconnection that run below conscious awareness.',
-      'Research by John Bowlby shows that these patterns form in childhood and become the default template for adult relationships. Your partner is not choosing to respond this way. Their system is doing what it was trained to do.',
-      'What they actually need, even if they cannot say it, is a partner who stays steady and does not escalate when things get hard. Calm, consistent responses over time are what shift the dynamic.'
-    ],
-    partnerBehaviors: [
-      { behavior: 'Goes quiet during conflict',         translation: 'Overwhelmed and self-regulating, not abandoning you', move: 'One warm message. Then give space.' },
-      { behavior: 'Says "I\'m fine" when they\'re not', translation: 'No language for feelings yet, or fears your reaction', move: 'Okay. I\'m here when you\'re ready.' },
-      { behavior: 'Needs space after intensity',        translation: 'Their nervous system needs to reset, not rejection',   move: 'Give space without withdrawing warmth.' },
-      { behavior: 'Returns warm after a hard moment',  translation: 'Regulated and missing connection. The bond is real.',  move: 'Welcome them back without punishment.' },
-    ],
-    scripts: [
-      { context: 'When you feel the distance growing',           theirMessage: 'Silent, cold, or suddenly distant',             say: 'I notice I am feeling disconnected. Can we check in?',                        note: 'Calm voice. Not urgent.',      why: 'Names the feeling without blame, keeping them from going defensive.' },
-      { context: 'When they pull away',                          theirMessage: 'Going quiet or pulling back',                   say: 'I am not going anywhere. Take the space you need.',                           note: 'Say it once. Then let it land.', why: 'Removes the threat of abandonment, which is what drives their withdrawal.' },
-      { context: 'When the cycle starts again',                  theirMessage: 'Pattern beginning to repeat',                   say: 'I think our cycle just started. Can we pause?',                               note: 'Say it softly, not accusingly.', why: 'Naming the pattern out loud interrupts the automatic nervous system response.' },
-      { context: 'When you need connection but they need space', theirMessage: 'Asking for space or going distant',             say: 'I need to feel close to you. What would work for both of us?',               note: 'Genuine question, not a demand.', why: 'Expresses need without demand, inviting collaboration instead of conflict.' },
-      { context: 'When things feel good',                        theirMessage: 'Warm, present, connected',                     say: 'This feels really good. I want more of this between us.',                     note: 'Simple. Sincere.',              why: 'Reinforces positive connection and sets a shared intention without pressure.' },
-      { context: 'When you feel triggered and want to spiral',   theirMessage: 'Late reply or brief response',                 say: 'I am feeling a little anxious. I am going to give myself an hour and then check in.', note: 'To yourself, not them.',   why: 'Interrupts the pursue-withdraw loop before it escalates.' },
-      { context: 'When they come back after going cold',         theirMessage: 'Suddenly warm again',                         say: 'I am glad you are here.',                                                     note: 'Short and warm. No punishment.', why: 'Welcomes reconnection without reinforcing the cycle.' },
-      { context: 'When you want to talk about the pattern',      theirMessage: 'A calm, neutral moment',                      say: 'I want to understand us better. Can we talk about what happens when we disconnect?', note: 'Not during conflict.',    why: 'Opens the meta-conversation from a place of curiosity, not blame.' },
-    ],
-    inPersonScripts: [
-      { context: 'When they go quiet in person',          say: 'Hey. I notice you have gone quiet. I am here.',                                note: 'Sit close. Keep your voice soft.' },
-      { context: 'When you need to slow a fight down',   say: 'I want to hear you. Can we slow down for a second?',                          note: 'Lower your voice. Make eye contact.' },
-      { context: 'When you want to reconnect after conflict', say: 'I do not want to go to bed feeling distant from you.',                  note: 'Touch their arm. Mean it.' },
-      { context: 'When closeness feels good',            say: 'This is what I want. Just this.',                                            note: 'No phones. Just presence.' },
-    ],
-    actions: [
-      'Name the cycle out loud together once this week.',
-      'Send one low-pressure message when you notice the urge to over-pursue.',
-      'Ask one open question instead of making an assumption.',
-      'Take a 20-minute walk alone when you feel triggered before responding.',
-      'Write down what safety feels like to you. Not what your partner does, what YOU feel.',
-      'Find one therapist who specializes in attachment for even one session together.'
-    ],
-    plan: [
-      'Day 1: Read this blueprint from start to finish. Underline one thing that resonates.',
-      'Day 2: Use one of the scripts in a low-stakes moment.',
-      'Day 3: Write down the last time the cycle happened. What triggered it?',
-      'Day 4: Do one thing today that is purely for your own regulation.',
-      'Day 5: Have a 10-minute check-in. No phones, no problem-solving. Just connect.',
-      'Day 6: Notice when the cycle starts and name it out loud instead of following it.',
-      'Day 7: Reflect: What is one thing you understand now that you did not before?'
-    ]
-  };
+// When personalization fails, never send the generic template. Park the order
+// (quiz answers are already saved on the lead), tell the customer a person is
+// fixing it within 24 hours, and alert the owner, who uses "Regenerate & resend"
+// on /admin once the cause is fixed. The sweep skips held rows (no title).
+async function holdOrderForReview({ sessionId, paymentIntent = null, email, name, flow, err }) {
+  await completePurchase({
+    stripeSessionId: sessionId,
+    paymentIntent,
+    blueprintData:   { _held: true, flow, heldAt: new Date().toISOString(), reason: err.message }
+  });
+
+  let customerTold = true;
+  try {
+    await sendOrderHeldEmail({ to: email, name: name || '' });
+  } catch (e) {
+    customerTold = false;
+    console.error(`[Hold] Could not email ${email}:`, e.message);
+  }
+
+  alert({
+    stage:  customerTold
+      ? 'Blueprint generation failed: order HELD, customer told to allow 24 hours. Fix the cause, then Regenerate & resend on /admin'
+      : 'Blueprint generation failed: order HELD, and the 24-hour notice to the customer ALSO failed. Contact them directly',
+    email,
+    detail: err.message
+  });
+  console.log(`⏸️  Order held for ${email} (session ${sessionId}): ${err.message}`);
 }
 
 // ─── UNCLAIMED BLUEPRINT REMINDERS ────────────────────────────────────────────
